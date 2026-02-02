@@ -47,21 +47,34 @@ import {
   onAuthStateChanged 
 } from 'firebase/auth';
 
+// --- 🔒 ADMIN PASSWORD SETTING ---
+// CHANGE THIS to whatever password you want!
+const ADMIN_PASSWORD = "1234"; 
+
 // --- CONFIGURATION ---
-const firebaseConfig = {
-  apiKey: "AIzaSyBpPMUxq-kBD-hQhvvilD6Wx_7hvkGiepQ",
+// ⚠️ IMPORTANT: If running locally, REPLACE the 'firebaseConfig' object below with your actual keys from Firebase Console!
+let firebaseConfig = {
+  apiKey: "AIzaSyBpPMUxq-kBD-hQhvvilD6Wx_7hvkGiepQ",
   authDomain: "elixirskin-crm.firebaseapp.com",
   projectId: "elixirskin-crm",
   storageBucket: "elixirskin-crm.firebasestorage.app",
   messagingSenderId: "979659640667",
   appId: "1:979659640667:web:7b225fb7d36f2a78c2947e"
 };
+
+try {
+  // Checks if we are in the Canvas/Preview environment
+  if (typeof __firebase_config !== 'undefined') {
+    firebaseConfig = JSON.parse(__firebase_config);
+  }
+} catch (e) {
+  console.error("Firebase Config Error:", e);
+}
+
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const db = getFirestore(app);
-const appId = 'ElixirSkin-Guatemala';
-
-	
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'elixirskin-guatemala';
 
 // --- CONSTANTS ---
 const TREATMENTS = [
@@ -169,7 +182,10 @@ const translations = {
     selectTreatment: "Select Treatment",
     selectProduct: "Select Product",
     export: "Export CSV",
-    exportSuccess: "Export Successful"
+    exportSuccess: "Export Successful",
+    editPatient: "Edit Patient",
+    deleteConfirm: "Are you sure you want to delete this patient? This cannot be undone.",
+    processing: "Processing..."
   },
   es: {
     // Portal
@@ -255,7 +271,10 @@ const translations = {
     selectTreatment: "Seleccionar Tratamiento",
     selectProduct: "Seleccionar Producto",
     export: "Exportar CSV",
-    exportSuccess: "Exportación Exitosa"
+    exportSuccess: "Exportación Exitosa",
+    editPatient: "Editar Paciente",
+    deleteConfirm: "¿Está seguro de eliminar este paciente? Esta acción no se puede deshacer.",
+    processing: "Procesando..."
   },
   kr: {
     // Portal
@@ -341,7 +360,10 @@ const translations = {
     selectTreatment: "시술 선택",
     selectProduct: "제품 선택",
     export: "CSV 내보내기",
-    exportSuccess: "내보내기 완료"
+    exportSuccess: "내보내기 완료",
+    editPatient: "고객 정보 수정",
+    deleteConfirm: "정말 삭제하시겠습니까? 이 작업은 되돌릴 수 없습니다.",
+    processing: "처리 중..."
   }
 };
 
@@ -353,9 +375,21 @@ const getRank = (spent) => {
   return { label: 'NORMAL', color: 'bg-white text-slate-500 border-slate-100' };
 };
 
+// Safe date parser to prevent crashes
+const safeDate = (dateStr) => {
+  try {
+    if (!dateStr) return '';
+    const d = new Date(dateStr);
+    return isNaN(d.getTime()) ? '' : d.toLocaleDateString();
+  } catch (e) {
+    return '';
+  }
+};
+
 const calculateAge = (dob) => {
   if (!dob) return '';
   const diff = Date.now() - new Date(dob).getTime();
+  if (isNaN(diff)) return ''; // Safety check
   const ageDate = new Date(diff); 
   return Math.abs(ageDate.getUTCFullYear() - 1970);
 };
@@ -407,10 +441,12 @@ export default function App() {
   // Auth & Security
   const [adminAuthenticated, setAdminAuthenticated] = useState(false);
   const [passwordInput, setPasswordInput] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false); // Double-click protection
   
   // Forms & Modals
   const [formSubmitted, setFormSubmitted] = useState(false);
   const [selectedPatient, setSelectedPatient] = useState(null);
+  const [editingPatientData, setEditingPatientData] = useState(null); // For "Edit Patient" Modal
   
   // -- NEW VISIT FORM STATE --
   const [visitTreatments, setVisitTreatments] = useState([{ name: '', price: 0 }]);
@@ -449,10 +485,14 @@ export default function App() {
   // --- FIREBASE INIT ---
   useEffect(() => {
     const initAuth = async () => {
-      if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
-        await signInWithCustomToken(auth, __initial_auth_token);
-      } else {
-        await signInAnonymously(auth);
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (err) {
+        console.error("Auth Init Error:", err);
       }
     };
     initAuth();
@@ -467,7 +507,7 @@ export default function App() {
     const qP = query(collection(db, 'artifacts', appId, 'public', 'data', 'patients'));
     const unsubP = onSnapshot(qP, (snap) => {
       setPatients(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-    });
+    }, (error) => console.error("Patients Sync Error:", error));
 
     // Sync Inventory
     const qI = query(collection(db, 'artifacts', appId, 'public', 'data', 'inventory'));
@@ -475,23 +515,32 @@ export default function App() {
       const items = snap.docs.map(d => ({ id: d.id, ...d.data() }));
       if (items.length === 0) seedInventory();
       else setInventory(items);
-    });
+    }, (error) => console.error("Inventory Sync Error:", error));
 
     return () => { unsubP(); unsubI(); };
   }, [user]);
 
   const seedInventory = async () => {
-    const defaults = [
-      { name: "Post-Treatment Cream", price: 250, stock: 45, sold: 0 },
-      { name: "Sunscreen SPF 50+", price: 180, stock: 32, sold: 0 },
-      { name: "Collagen Supplements", price: 350, stock: 18, sold: 0 }
-    ];
-    defaults.forEach(item => addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'inventory'), item));
+    try {
+      const defaults = [
+        { name: "Post-Treatment Cream", price: 250, stock: 45, sold: 0 },
+        { name: "Sunscreen SPF 50+", price: 180, stock: 32, sold: 0 },
+        { name: "Collagen Supplements", price: 350, stock: 18, sold: 0 }
+      ];
+      for (const item of defaults) {
+        await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'inventory'), item);
+      }
+    } catch (e) {
+      console.error("Seed Error:", e);
+    }
   };
 
   // --- HANDLERS ---
   const handleIntakeSubmit = async (e) => {
     e.preventDefault();
+    if (isSubmitting) return;
+    setIsSubmitting(true);
+
     const fd = new FormData(e.target);
     const interests = selectedInterests;
     
@@ -511,17 +560,25 @@ export default function App() {
       lastLanguage: lang
     };
 
-    await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'patients'), data);
-    setFormSubmitted(true);
-    setSelectedInterests([]);
+    try {
+      await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'patients'), data);
+      setFormSubmitted(true);
+      setSelectedInterests([]);
+    } catch (error) {
+      console.error("Registration Error:", error);
+      alert("Error saving registration. Please try again.");
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   // New Visit Form Handlers
   const addTreatmentRow = () => setVisitTreatments([...visitTreatments, { name: '', price: 0 }]);
   const removeTreatmentRow = (idx) => setVisitTreatments(visitTreatments.filter((_, i) => i !== idx));
   const updateTreatmentRow = (idx, field, value) => {
-    const newRows = [...visitTreatments];
-    newRows[idx][field] = value;
+    const newRows = visitTreatments.map((row, i) => 
+      i === idx ? { ...row, [field]: value } : row
+    );
     setVisitTreatments(newRows);
   };
 
@@ -529,78 +586,128 @@ export default function App() {
   const removeProductRow = (idx) => setVisitProducts(visitProducts.filter((_, i) => i !== idx));
   const updateProductRow = (idx, name) => {
     const prod = inventory.find(i => i.name === name);
-    const newRows = [...visitProducts];
-    newRows[idx].name = name;
-    newRows[idx].price = prod ? prod.price : 0;
+    const newRows = visitProducts.map((row, i) => 
+      i === idx ? { ...row, name: name, price: prod ? prod.price : 0 } : row
+    );
     setVisitProducts(newRows);
   };
 
   const logVisit = async (e) => {
     e.preventDefault();
-    const patientRef = doc(db, 'artifacts', appId, 'public', 'data', 'patients', selectedPatient.id);
-    const patient = patients.find(p => p.id === selectedPatient.id);
+    if (isSubmitting) return;
+    if (!selectedPatient) return; // Guard against null patient
     
-    // 1. Filter out empty entries
-    const validTreatments = visitTreatments.filter(t => t.name !== '');
-    const validProducts = visitProducts.filter(p => p.name !== '');
+    setIsSubmitting(true);
+    try {
+      const patientRef = doc(db, 'artifacts', appId, 'public', 'data', 'patients', selectedPatient.id);
+      const patient = patients.find(p => p.id === selectedPatient.id);
+      
+      if (!patient) throw new Error("Patient not found in memory");
 
-    // 2. Update Inventory for ALL products sold
-    for (const pItem of validProducts) {
-      const prod = inventory.find(i => i.name === pItem.name);
-      if (prod) {
-        const prodRef = doc(db, 'artifacts', appId, 'public', 'data', 'inventory', prod.id);
-        await updateDoc(prodRef, { stock: prod.stock - 1, sold: (prod.sold || 0) + 1 });
+      // 1. Filter out empty entries
+      const validTreatments = visitTreatments.filter(t => t.name !== '');
+      const validProducts = visitProducts.filter(p => p.name !== '');
+
+      // 2. Update Inventory for ALL products sold
+      for (const pItem of validProducts) {
+        const prod = inventory.find(i => i.name === pItem.name);
+        if (prod) {
+          const prodRef = doc(db, 'artifacts', appId, 'public', 'data', 'inventory', prod.id);
+          await updateDoc(prodRef, { stock: prod.stock - 1, sold: (prod.sold || 0) + 1 });
+        }
       }
+
+      const tTotal = validTreatments.reduce((sum, t) => sum + Number(t.price), 0);
+      const pTotal = validProducts.reduce((sum, p) => sum + Number(p.price), 0);
+      const totalVisitPrice = tTotal + pTotal;
+
+      const newVisit = { 
+        // Main identifier for legacy analytics
+        treatment: validTreatments.length > 0 ? validTreatments[0].name : (validProducts.length > 0 ? 'Product Purchase' : 'Consultation'),
+        
+        // New Structure
+        treatments: validTreatments,
+        products: validProducts,
+        
+        // Financials
+        treatmentPrice: tTotal,
+        productPrice: pTotal,
+        totalPrice: totalVisitPrice,
+        price: totalVisitPrice, // Legacy support
+        
+        nextAppt: visitNextAppt,
+        date: new Date().toISOString() 
+      };
+
+      const updatedVisits = [...(patient.visits || []), newVisit];
+      await updateDoc(patientRef, { visits: updatedVisits });
+      
+      // Reset Form
+      setSelectedPatient(null);
+      setVisitTreatments([{ name: '', price: 0 }]);
+      setVisitProducts([]);
+      setVisitNextAppt('');
+    } catch (error) {
+      console.error("Log Visit Error:", error);
+      alert("Error logging visit. Please try again.");
+    } finally {
+      setIsSubmitting(false);
     }
-
-    const tTotal = validTreatments.reduce((sum, t) => sum + Number(t.price), 0);
-    const pTotal = validProducts.reduce((sum, p) => sum + Number(p.price), 0);
-    const totalVisitPrice = tTotal + pTotal;
-
-    const newVisit = { 
-      // Main identifier for legacy analytics (fallback to first treatment or 'Product Run')
-      treatment: validTreatments.length > 0 ? validTreatments[0].name : (validProducts.length > 0 ? 'Product Purchase' : 'Consultation'),
-      
-      // New Structure
-      treatments: validTreatments,
-      products: validProducts,
-      
-      // Financials
-      treatmentPrice: tTotal,
-      productPrice: pTotal,
-      totalPrice: totalVisitPrice,
-      price: totalVisitPrice, // Legacy support
-      
-      nextAppt: visitNextAppt,
-      date: new Date().toISOString() 
-    };
-
-    const updatedVisits = [...(patient.visits || []), newVisit];
-    await updateDoc(patientRef, { visits: updatedVisits });
-    
-    // Reset Form
-    setSelectedPatient(null);
-    setVisitTreatments([{ name: '', price: 0 }]);
-    setVisitProducts([]);
-    setVisitNextAppt('');
   };
 
   const handleProductSave = async (e) => {
     e.preventDefault();
-    const fd = new FormData(e.target);
-    const data = {
-      name: fd.get('name'),
-      price: Number(fd.get('price')),
-      stock: Number(fd.get('stock')),
-      sold: editingProduct?.id ? editingProduct.sold : 0
-    };
+    try {
+      const fd = new FormData(e.target);
+      const data = {
+        name: fd.get('name'),
+        price: Number(fd.get('price')),
+        stock: Number(fd.get('stock')),
+        sold: editingProduct?.id ? editingProduct.sold : 0
+      };
 
-    if (editingProduct?.id) {
-      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'inventory', editingProduct.id), data);
-    } else {
-      await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'inventory'), data);
+      if (editingProduct?.id) {
+        await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'inventory', editingProduct.id), data);
+      } else {
+        await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'inventory'), data);
+      }
+      setEditingProduct(null);
+    } catch (error) {
+      console.error("Product Save Error:", error);
+      alert("Error saving product.");
     }
-    setEditingProduct(null);
+  };
+
+  // --- PATIENT MANAGEMENT HANDLERS ---
+  const handleDeletePatient = async (patientId) => {
+    if (window.confirm(t.deleteConfirm)) {
+      try {
+        await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'patients', patientId));
+      } catch (error) {
+        console.error("Delete Error:", error);
+        alert("Error deleting patient.");
+      }
+    }
+  };
+
+  const handleUpdatePatient = async (e) => {
+    e.preventDefault();
+    try {
+      const fd = new FormData(e.target);
+      const updatedData = {
+        name: fd.get('name'),
+        email: fd.get('email'),
+        phone: fd.get('phone'),
+        dob: fd.get('dob'),
+        allergies: fd.get('allergies')
+      };
+      
+      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'patients', editingPatientData.id), updatedData);
+      setEditingPatientData(null);
+    } catch (error) {
+      console.error("Update Error:", error);
+      alert("Error updating patient.");
+    }
   };
   
   // -- EXPORT HANDLERS --
@@ -613,7 +720,7 @@ export default function App() {
          Phone: p.phone,
          Gender: p.gender,
          DOB: p.dob,
-         Registered: new Date(p.registeredAt).toLocaleDateString(),
+         Registered: safeDate(p.registeredAt),
          TotalVisits: p.visits?.length || 0,
          TotalLTV: totalSpent
        };
@@ -636,17 +743,15 @@ export default function App() {
     const start = new Date(dateRange.start).getTime();
     const end = new Date(dateRange.end).getTime() + 86400000;
     
-    // Flatten visits into a transaction ledger
     const transactions = [];
     patients.forEach(p => {
       p.visits?.forEach(v => {
         const vDate = new Date(v.date).getTime();
         if (vDate >= start && vDate <= end) {
-           // Create a row for each item in the visit to allow pivot tables
            if (v.treatments) {
              v.treatments.forEach(tr => {
                transactions.push({
-                 Date: new Date(v.date).toLocaleDateString(),
+                 Date: safeDate(v.date),
                  Patient: p.name,
                  Type: 'Treatment',
                  Item: tr.name,
@@ -657,7 +762,7 @@ export default function App() {
            if (v.products) {
              v.products.forEach(pr => {
                transactions.push({
-                 Date: new Date(v.date).toLocaleDateString(),
+                 Date: safeDate(v.date),
                  Patient: p.name,
                  Type: 'Product',
                  Item: pr.name,
@@ -665,10 +770,9 @@ export default function App() {
                });
              });
            }
-           // Legacy fallback
            if (!v.treatments && !v.products) {
               transactions.push({
-                 Date: new Date(v.date).toLocaleDateString(),
+                 Date: safeDate(v.date),
                  Patient: p.name,
                  Type: 'Legacy Visit',
                  Item: v.treatment,
@@ -687,12 +791,11 @@ export default function App() {
       const term = searchTerm.toLowerCase();
       if (!term) return true;
       const nameMatch = p.name?.toLowerCase().includes(term);
-      // Check legacy treatment OR new treatments array
       const treatmentMatch = p.visits?.some(v => {
         if (v.treatments) {
-          return v.treatments.some(t => t.name.toLowerCase().includes(term));
+          return v.treatments.some(t => t.name && t.name.toLowerCase().includes(term));
         }
-        return v.treatment?.toLowerCase().includes(term);
+        return v.treatment && v.treatment.toLowerCase().includes(term);
       });
       return nameMatch || treatmentMatch;
     });
@@ -711,30 +814,23 @@ export default function App() {
       p.visits?.forEach(v => {
         const vDate = new Date(v.date).getTime();
         if (vDate >= start && vDate <= end) {
-          // --- REVENUE CALC ---
           const total = Number(v.totalPrice) || Number(v.price) || 0;
           revenue += total;
           if (v.productPrice) productRevenue += Number(v.productPrice);
 
-          // --- TREATMENT COUNTS ---
-          // Support multiple treatments
           if (v.treatments && Array.isArray(v.treatments)) {
             v.treatments.forEach(t => {
               if (t.name) treatmentCounts[t.name] = (treatmentCounts[t.name] || 0) + 1;
             });
           } else if (v.treatment && v.treatment !== 'Product Purchase') {
-            // Legacy single treatment fallback
             treatmentCounts[v.treatment] = (treatmentCounts[v.treatment] || 0) + 1;
           }
 
-          // --- PRODUCT COUNTS ---
-          // Support multiple products
           if (v.products && Array.isArray(v.products)) {
              v.products.forEach(prod => {
                if (prod.name) productCounts[prod.name] = (productCounts[prod.name] || 0) + 1;
              });
           } else if (v.upsell) {
-            // Legacy single product fallback
             productCounts[v.upsell] = (productCounts[v.upsell] || 0) + 1;
           }
         }
@@ -796,7 +892,14 @@ export default function App() {
             maxLength={6}
           />
           <button 
-            onClick={() => passwordInput === '1234' ? setAdminAuthenticated(true) : alert(t.accessDenied)}
+            onClick={() => {
+              if (passwordInput === ADMIN_PASSWORD) {
+                setAdminAuthenticated(true);
+                setPasswordInput(''); // Clear password on success
+              } else {
+                alert(t.accessDenied);
+              }
+            }}
             className="w-full bg-slate-900 text-white py-3 rounded-xl font-bold hover:bg-black"
           >
             {t.login}
@@ -813,7 +916,7 @@ export default function App() {
       <div className="min-h-screen bg-slate-50 flex flex-col items-center p-4 font-sans">
         <div className="w-full max-w-2xl bg-white rounded-3xl shadow-xl overflow-hidden border border-slate-100 my-8">
           <div className="bg-slate-900 p-8 text-center relative">
-            <button onClick={() => setView('admin')} className="absolute top-4 right-4 text-slate-400 hover:text-white transition-colors">
+            <button onClick={() => { setPasswordInput(''); setView('admin'); }} className="absolute top-4 right-4 text-slate-400 hover:text-white transition-colors">
               <Settings size={20} />
             </button>
             <h1 className="text-white text-3xl font-light tracking-tight">{t.welcome}</h1>
@@ -915,8 +1018,8 @@ export default function App() {
                 
                 <p className="text-xs text-slate-400 italic">{t.requiredFields}</p>
 
-                <button type="submit" className="w-full py-4 bg-slate-900 text-white rounded-xl font-bold hover:bg-black transition-all shadow-lg transform active:scale-95">
-                  {t.submit}
+                <button type="submit" disabled={isSubmitting} className="w-full py-4 bg-slate-900 text-white rounded-xl font-bold hover:bg-black transition-all shadow-lg transform active:scale-95 disabled:opacity-50">
+                  {isSubmitting ? t.processing : t.submit}
                 </button>
               </form>
             )}
@@ -1069,12 +1172,24 @@ export default function App() {
                            </td>
                            <td className="p-4 font-bold text-slate-900">Q {totalSpent.toLocaleString()}</td>
                            <td className="p-4 text-sm text-slate-500">{p.visits?.length || 0}</td>
-                           <td className="p-4">
+                           <td className="p-4 flex gap-2" onClick={(e) => e.stopPropagation()}>
                              <button 
-                               onClick={(e) => { e.stopPropagation(); setSelectedPatient(p); }}
+                               onClick={() => setSelectedPatient(p)}
                                className="px-3 py-1.5 bg-indigo-50 text-indigo-700 rounded-lg text-xs font-bold hover:bg-indigo-100 transition-colors"
                              >
                                + {t.addVisit}
+                             </button>
+                             <button 
+                               onClick={() => setEditingPatientData(p)}
+                               className="p-1.5 text-slate-400 hover:text-slate-700 bg-slate-50 rounded-lg hover:bg-slate-200"
+                             >
+                               <Edit2 size={16} />
+                             </button>
+                             <button 
+                               onClick={() => handleDeletePatient(p.id)}
+                               className="p-1.5 text-slate-400 hover:text-red-600 bg-slate-50 rounded-lg hover:bg-red-50"
+                             >
+                               <Trash2 size={16} />
                              </button>
                            </td>
                          </tr>
@@ -1287,12 +1402,34 @@ export default function App() {
                   </div>
                   <button 
                     onClick={logVisit}
-                    className="w-full py-4 bg-indigo-600 text-white rounded-xl font-bold hover:bg-indigo-700 shadow-lg"
+                    disabled={isSubmitting}
+                    className="w-full py-4 bg-indigo-600 text-white rounded-xl font-bold hover:bg-indigo-700 shadow-lg disabled:opacity-50"
                   >
-                    {t.saveRecord}
+                    {isSubmitting ? t.processing : t.saveRecord}
                   </button>
                </div>
             </div>
+          </div>
+        )}
+
+        {/* EDIT PATIENT MODAL */}
+        {editingPatientData && (
+          <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4 z-50">
+             <div className="bg-white rounded-3xl w-full max-w-lg shadow-2xl p-6">
+               <h2 className="text-xl font-bold text-slate-900 mb-4">{t.editPatient}</h2>
+               <form onSubmit={handleUpdatePatient} className="space-y-4">
+                  <input name="name" defaultValue={editingPatientData.name} placeholder={t.fullName} className="w-full p-3 bg-slate-50 border rounded-xl outline-none" />
+                  <input name="email" defaultValue={editingPatientData.email} placeholder={t.email} className="w-full p-3 bg-slate-50 border rounded-xl outline-none" />
+                  <input name="phone" defaultValue={editingPatientData.phone} placeholder={t.phone} className="w-full p-3 bg-slate-50 border rounded-xl outline-none" />
+                  <input name="dob" type="date" defaultValue={editingPatientData.dob} className="w-full p-3 bg-slate-50 border rounded-xl outline-none" />
+                  <textarea name="allergies" defaultValue={editingPatientData.allergies} placeholder={t.allergies} rows="2" className="w-full p-3 bg-slate-50 border rounded-xl outline-none" />
+                  
+                  <div className="flex gap-2 pt-4">
+                    <button type="button" onClick={() => setEditingPatientData(null)} className="flex-1 py-3 bg-slate-100 text-slate-600 rounded-xl font-bold">{t.exit}</button>
+                    <button type="submit" className="flex-1 py-3 bg-slate-900 text-white rounded-xl font-bold">{t.save}</button>
+                  </div>
+               </form>
+             </div>
           </div>
         )}
 
@@ -1342,7 +1479,7 @@ export default function App() {
                        {viewPatientDetails.visits?.slice().reverse().map((v, i) => (
                          <div key={i} className="flex gap-4 items-start bg-slate-50 p-2 rounded-lg border border-slate-100">
                             <div className="text-xs font-medium text-slate-500 w-20">
-                              {new Date(v.date).toLocaleDateString()}
+                              {safeDate(v.date)}
                             </div>
                             <div className="flex-1 space-y-1">
                                {/* Render Treatments Array or Legacy Treatment */}
